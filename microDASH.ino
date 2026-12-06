@@ -13,6 +13,9 @@
  * NON usare questi dati per decisioni terapeutiche: puo' avere ritardi o interruzioni.
  * Fai sempre riferimento all'app/ricevitore Dexcom.
  *
+ * Schermate 4-6 (swipe): data e ora (NTP), fase lunare di oggi, meteo di oggi (Open-Meteo, senza
+ * chiave). Fuso orario/citta' e citta' del meteo si cambiano nella sezione CONFIGURAZIONE.
+ *
  * Prerequisiti:
  *  - Modbus TCP abilitato sull'inverter (SetApp > Commissioning > Site Communication >
  *    Modbus TCP > Enable). Porta di default 1502, Unit ID 1.
@@ -79,6 +82,19 @@ const bool  DEXCOM_VERIFY_TLS = true;                // false = non verifica il 
 const int   GLUCOSE_STALE_MIN = 15;                  // oltre questi minuti il valore non viene piu' mostrato
 // Soglie colore (mg/dL)
 const int GL_URGENT_LOW = 55, GL_LOW = 70, GL_HIGH = 180, GL_VERY_HIGH = 250;
+// Ora e fase lunare: fuso orario per nome (vedi TZ_TABLE piu' sotto) oppure stringa POSIX TZ
+// (es. "CET-1CEST,M3.5.0,M10.5.0/3"). La citta' mostrata si ricava dal nome (Europe/Rome -> ROMA)
+// o dalla tabella; con TIMEZONE_LABEL puoi forzare un testo diverso.
+const char *TIMEZONE_NAME  = "Europe/Rome";
+const char *TIMEZONE_LABEL = "";
+// Meteo (Open-Meteo, gratuito, senza chiave). La citta' viene cercata per nome; per usare coordinate
+// precise metti WEATHER_LAT/LON diversi da 999. WEATHER_COUNTRY: codice a 2 lettere, "" = nessun filtro.
+const char *WEATHER_CITY    = "Velletri";
+const char *WEATHER_COUNTRY = "IT";
+const float WEATHER_LAT = 999, WEATHER_LON = 999;
+const uint32_t WEATHER_REFRESH_MIN = 30;       // ogni quanti minuti aggiornare il meteo
+const bool  WEATHER_VERIFY_TLS = true;         // false solo se la connessione HTTPS fallisce
+
 // Durate selezionabili (minuti)
 const uint8_t MINUTES_PRESETS[] = {1, 2, 3, 5, 10, 15, 20, 30, 45, 60};
 const int     N_PRESETS = sizeof(MINUTES_PRESETS) / sizeof(MINUTES_PRESETS[0]);
@@ -125,6 +141,31 @@ struct TouchData { bool down; int x, y; };
 // 5 FortyFiveDown, 6 SingleDown, 7 DoubleDown, 8/9 non disponibile.
 struct Glucose { bool valid; int value; int trend; long epoch; };
 enum DxResult { DX_OK, DX_NODATA, DX_LOGIN_FAIL, DX_FAIL };
+
+// Fuso orario noto: nome IANA, regola POSIX, etichetta citta' e latitudine (per l'emisfero della luna).
+struct TzInfo { const char *name; const char *posix; const char *label; float lat; };
+// Ultimo meteo letto.
+struct Weather { bool valid; float temp, tmax, tmin; int code, pop; };
+
+const TzInfo TZ_TABLE[] = {
+  {"Europe/Rome",         "CET-1CEST,M3.5.0,M10.5.0/3",   "ROMA",       41.9f},
+  {"Europe/Paris",        "CET-1CEST,M3.5.0,M10.5.0/3",   "PARIGI",     48.9f},
+  {"Europe/Berlin",       "CET-1CEST,M3.5.0,M10.5.0/3",   "BERLINO",    52.5f},
+  {"Europe/Madrid",       "CET-1CEST,M3.5.0,M10.5.0/3",   "MADRID",     40.4f},
+  {"Europe/London",       "GMT0BST,M3.5.0/1,M10.5.0",     "LONDRA",     51.5f},
+  {"Europe/Lisbon",       "WET0WEST,M3.5.0/1,M10.5.0",    "LISBONA",    38.7f},
+  {"Europe/Athens",       "EET-2EEST,M3.5.0/3,M10.5.0/4", "ATENE",      38.0f},
+  {"America/New_York",    "EST5EDT,M3.2.0,M11.1.0",       "NEW YORK",   40.7f},
+  {"America/Chicago",     "CST6CDT,M3.2.0,M11.1.0",       "CHICAGO",    41.9f},
+  {"America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0",       "LOS ANGELES",34.1f},
+  {"America/Sao_Paulo",   "<-03>3",                       "SAN PAOLO", -23.5f},
+  {"Asia/Tokyo",          "JST-9",                        "TOKYO",      35.7f},
+  {"Asia/Dubai",          "<+04>-4",                      "DUBAI",      25.2f},
+  {"Asia/Kolkata",        "IST-5:30",                     "CALCUTTA",   22.6f},
+  {"Australia/Sydney",    "AEST-10AEDT,M10.1.0,M4.1.0/3", "SYDNEY",    -33.9f},
+  {"UTC",                 "UTC0",                         "UTC",        45.0f},
+};
+const int N_TZ = sizeof(TZ_TABLE) / sizeof(TZ_TABLE[0]);
 
 // Stack piu' grande per il task loop(): le richieste HTTP/cifratura usano parecchio stack.
 // ATTENZIONE: la macro definisce una funzione, quindi il preprocessore Arduino genera i prototipi
@@ -385,7 +426,7 @@ bool dxLogin() {
 
 // Ritorna il puntatore al valore dopo  "chiave":  (spazi saltati), o nullptr.
 const char *dxFindKey(const char *json, const char *key) {
-  char pat[16];
+  char pat[48];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
   const char *p = strstr(json, pat);
   if (!p) return nullptr;
@@ -499,7 +540,7 @@ void showAll(bool invOk, float prodKw, bool mtrOk, float gridKw /* + = export */
 void showStatus(const char *msg, uint16_t color) { setField(fStatus, msg, color); }
 
 // ---------- Navigazione fra schermate ----------
-const int NUM_PAGES = 3;     // 0 = fotovoltaico, 1 = irrigazione, 2 = glicemia
+const int NUM_PAGES = 6;     // 0 fotovoltaico, 1 irrigazione, 2 glicemia, 3 ora, 4 luna, 5 meteo
 int page = 0;
 
 // Ultimo valore buono del fotovoltaico: se una lettura fallisce lo teniamo a schermo per
@@ -543,8 +584,24 @@ Field fGUnit = { 88, 142,  90, 16, 2, "", 0};
 Field fGAge  = {120, 170, 170, 16, 2, "", 0};
 Field fGMsg  = {120, 194, 180, 16, 2, "", 0};
 
+// Data/ora, luna, meteo
+Field fCCity = {120,  32, 170, 16, 2, "", 0};
+Field fCTime = {120,  94, 200, 44, 6, "", 0};
+Field fCSec  = {120, 136,  60, 24, 3, "", 0};
+Field fCDay  = {120, 170, 180, 24, 3, "", 0};
+Field fCDate = {120, 200, 150, 16, 2, "", 0};
+Field fMCity = {120,  32, 170, 16, 2, "", 0};
+Field fMName = {120, 178, 190, 16, 2, "", 0};
+Field fMInfo = {120, 204, 150, 16, 2, "", 0};
+Field fWCity   = {120,  30, 170, 16, 2, "", 0};
+Field fWTemp   = {100, 128, 110, 44, 6, "", 0};
+Field fWDesc   = {120, 162, 190, 16, 2, "", 0};
+Field fWMinMax = {120, 186, 190, 16, 2, "", 0};
+Field fWMsg    = {120, 208, 170, 16, 2, "", 0};
+
 void invalidateFields() {
-  Field *all[] = {&fProd, &fGridLb, &fHomeLb, &fGrid, &fHome, &fStatus, &fIAlias, &fIZone, &fIVal, &fIMsg, &fGVal, &fGUnit, &fGAge, &fGMsg};
+  Field *all[] = {&fProd, &fGridLb, &fHomeLb, &fGrid, &fHome, &fStatus, &fIAlias, &fIZone, &fIVal, &fIMsg, &fGVal, &fGUnit, &fGAge, &fGMsg,
+                  &fCCity, &fCTime, &fCSec, &fCDay, &fCDate, &fMCity, &fMName, &fMInfo, &fWCity, &fWTemp, &fWDesc, &fWMinMax, &fWMsg};
   for (Field *f : all) { f->last[0] = 0; f->lastColor = 0; }
 }
 
@@ -788,6 +845,343 @@ void pollGlucose() {
   renderGlucose();
 }
 
+// ---------- Fuso orario, ora locale ----------
+const TzInfo *tzLookup() {
+  for (int i = 0; i < N_TZ; i++) if (strcmp(TZ_TABLE[i].name, TIMEZONE_NAME) == 0) return &TZ_TABLE[i];
+  return nullptr;
+}
+
+const char *tzPosix() {                      // se il nome non e' in tabella lo trattiamo come stringa POSIX
+  const TzInfo *t = tzLookup();
+  return t ? t->posix : TIMEZONE_NAME;
+}
+
+float tzLatitude() {
+  const TzInfo *t = tzLookup();
+  return t ? t->lat : 45.0f;                 // fuori tabella: emisfero nord
+}
+
+void cityLabel(char *buf, size_t n) {
+  if (TIMEZONE_LABEL[0]) { snprintf(buf, n, "%.15s", TIMEZONE_LABEL); return; }
+  if (const TzInfo *t = tzLookup()) { snprintf(buf, n, "%.15s", t->label); return; }
+  const char *slash = strrchr(TIMEZONE_NAME, '/');                      // "Europe/Rome" -> "ROME"
+  snprintf(buf, n, "%.15s", slash ? slash + 1 : TIMEZONE_NAME);
+  for (char *p = buf; *p; p++) *p = (*p == '_') ? ' ' : toupper((unsigned char)*p);
+}
+
+bool localNow(struct tm &tmv) {
+  long e = nowEpoch();
+  if (!e) return false;
+  time_t t = (time_t)e;
+  localtime_r(&t, &tmv);                     // usa il fuso impostato con configTzTime()
+  return true;
+}
+
+// ---------- Schermata data e ora ----------
+
+const char *DAY_NAMES[]   = {"DOMENICA", "LUNEDI", "MARTEDI", "MERCOLEDI", "GIOVEDI", "VENERDI", "SABATO"};
+const char *MONTH_NAMES[] = {"GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"};
+
+void renderClock() {
+  struct tm tmv;
+  char buf[24];
+  if (!localNow(tmv)) {
+    setField(fCTime, "--:--", C_GREY);
+    setField(fCSec, "", C_GREY);
+    setField(fCDay, "", C_GREY);
+    setField(fCDate, WiFi.status() == WL_CONNECTED ? "SYNC ORA..." : "NO WIFI", C_YELLOW);
+    return;
+  }
+  snprintf(buf, sizeof(buf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+  setField(fCTime, buf, C_TEXT);
+  snprintf(buf, sizeof(buf), "%02d", tmv.tm_sec);
+  setField(fCSec, buf, C_GREY);
+  setField(fCDay, DAY_NAMES[tmv.tm_wday], C_TEXT);
+  snprintf(buf, sizeof(buf), "%d %s %d", tmv.tm_mday, MONTH_NAMES[tmv.tm_mon], tmv.tm_year + 1900);
+  setField(fCDate, buf, C_GREY);
+}
+
+void drawClockPage() {
+  invalidateFields();
+  gfx->fillScreen(C_BG);
+  char city[16];
+  cityLabel(city, sizeof(city));
+  setField(fCCity, city, C_GREY);
+  renderClock();
+  drawDots();
+}
+
+void tickClock() {
+  static uint32_t last = 0;
+  if (millis() - last < 200) return;
+  last = millis();
+  renderClock();
+}
+
+// ---------- Schermata fase lunare ----------
+// Eta' della luna in giorni (0 = nuova) con il metodo del mese sinodico medio: errore tipico < 1 giorno.
+const uint16_t C_MOON_LIT = 0xFFB8, C_MOON_DARK = 0x1906;
+const int MOON_X = 120, MOON_Y = 98, MOON_R = 52;
+int gMoonKey = -1;                          // cache del disegno: ridisegna solo se la fase cambia
+
+double moonAgeDays(long epoch) {
+  const double SYN = 29.530588853;
+  double jd = epoch / 86400.0 + 2440587.5;
+  double age = fmod(jd - 2451550.1, SYN);     // 2451550.1 = luna nuova del 6 gennaio 2000
+  return age < 0 ? age + SYN : age;
+}
+
+void drawMoonDisc(double age, bool flip) {
+  const double SYN = 29.530588853;
+  double p = age / SYN;                       // 0..1 (0 nuova, 0.5 piena)
+  double c = cos(2.0 * 3.14159265358979 * p);
+  gfx->fillRect(MOON_X - MOON_R - 2, MOON_Y - MOON_R - 2, 2 * MOON_R + 5, 2 * MOON_R + 5, C_BG);
+  for (int dy = -MOON_R; dy <= MOON_R; dy++) {
+    int w = (int)(sqrt((double)MOON_R * MOON_R - (double)dy * dy) + 0.5);
+    int y = MOON_Y + dy;
+    gfx->drawFastHLine(MOON_X - w, y, 2 * w + 1, C_MOON_DARK);
+    int a, b;                                  // tratto illuminato [a,b] relativo al centro
+    if (p < 0.5) { a = (int)(c * w); b = w; }  // crescente: luce a destra (emisfero nord)
+    else         { a = -w; b = (int)(-c * w); }// calante: luce a sinistra
+    if (flip) { int na = -b, nb = -a; a = na; b = nb; }   // emisfero sud: specchiata
+    if (b >= a) gfx->drawFastHLine(MOON_X + a, y, b - a + 1, C_MOON_LIT);
+  }
+}
+
+void renderMoon(bool force) {
+  long now = nowEpoch();
+  if (!now) {
+    setField(fMName, WiFi.status() == WL_CONNECTED ? "SYNC ORA..." : "NO WIFI", C_YELLOW);
+    setField(fMInfo, "", C_GREY);
+    return;
+  }
+  double age = moonAgeDays(now);
+  const double SYN = 29.530588853;
+  double p = age / SYN;
+  int key = (int)(age * 20);                  // cambia ogni ~1,2 ore
+  if (force || key != gMoonKey) {
+    gMoonKey = key;
+    drawMoonDisc(age, tzLatitude() < 0);
+  }
+  static const char *names[8] = {"LUNA NUOVA", "FALCE CRESCENTE", "PRIMO QUARTO", "GIBBOSA CRESC.",
+                                 "LUNA PIENA", "GIBBOSA CALANTE", "ULTIMO QUARTO", "FALCE CALANTE"};
+  setField(fMName, names[(int)(p * 8 + 0.5) % 8], C_TEXT);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "ILLUM. %d%%", (int)((1.0 - cos(2.0 * 3.14159265358979 * p)) / 2.0 * 100.0 + 0.5));
+  setField(fMInfo, buf, C_GREY);
+}
+
+void drawMoonPage() {
+  invalidateFields();
+  gfx->fillScreen(C_BG);
+  char city[16];
+  cityLabel(city, sizeof(city));
+  setField(fMCity, city, C_GREY);
+  gMoonKey = -1;
+  renderMoon(true);
+  drawDots();
+}
+
+void tickMoon() {
+  static uint32_t last = 0;
+  if (millis() - last < 30000) return;
+  last = millis();
+  renderMoon(false);
+}
+
+// ---------- Schermata meteo (Open-Meteo) ----------
+Weather gW = {false, 0, 0, 0, 0, 0};
+const char *wMsg = "";
+uint32_t wNextPoll = 0;
+bool wResolved = false;
+float wLat = 0, wLon = 0;
+
+String urlEncode(const char *s) {
+  String o;
+  const char *hex = "0123456789ABCDEF";
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+    else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+bool httpsGetText(const String &url, String &out) {
+  WiFiClientSecure tls;                       // dichiarato prima di HTTPClient (ordine di distruzione)
+  HTTPClient http;
+  if (WEATHER_VERIFY_TLS) tls.useBuiltinCACertBundle();
+  else                    tls.setInsecure();
+  if (!http.begin(tls, url)) return false;
+  http.setTimeout(10000);
+  int code = http.GET();
+  if (code == 200) out = http.getString();
+  http.end();
+  Serial.printf("weather HTTP %d\n", code);
+  return code == 200;
+}
+
+bool resolveWeatherLocation() {
+  if (WEATHER_LAT != 999 && WEATHER_LON != 999) { wLat = WEATHER_LAT; wLon = WEATHER_LON; return true; }
+  String url = String("https://geocoding-api.open-meteo.com/v1/search?count=1&language=it&format=json&name=") + urlEncode(WEATHER_CITY);
+  if (WEATHER_COUNTRY[0]) url += String("&countryCode=") + WEATHER_COUNTRY;
+  String out;
+  if (!httpsGetText(url, out)) { wMsg = "ERRORE METEO"; return false; }
+  const char *la = dxFindKey(out.c_str(), "latitude");
+  const char *lo = dxFindKey(out.c_str(), "longitude");
+  if (!la || !lo) { wMsg = "CITTA KO"; return false; }     // risposta senza "results": nome sconosciuto
+  wLat = atof(la);
+  wLon = atof(lo);
+  return true;
+}
+
+bool fetchWeather(Weather &w) {
+  if (!wResolved) {
+    if (!resolveWeatherLocation()) return false;
+    wResolved = true;
+  }
+  char url[300];
+  snprintf(url, sizeof(url),
+      "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code"
+      "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1",
+      wLat, wLon);
+  String out;
+  if (!httpsGetText(url, out)) { wMsg = "ERRORE METEO"; return false; }
+  const char *cur = dxFindKey(out.c_str(), "current");           // "current_units" precede, ma ha un altro nome
+  const char *day = dxFindKey(out.c_str(), "daily");
+  if (!cur || !day) { wMsg = "ERRORE METEO"; return false; }
+  const char *t  = dxFindKey(cur, "temperature_2m");
+  const char *wc = dxFindKey(cur, "weather_code");
+  const char *mx = dxFindKey(day, "temperature_2m_max");
+  const char *mn = dxFindKey(day, "temperature_2m_min");
+  const char *pp = dxFindKey(day, "precipitation_probability_max");
+  if (!t || !wc || !mx || !mn) { wMsg = "ERRORE METEO"; return false; }
+  w.temp = atof(t);
+  w.code = atoi(wc);
+  w.tmax = atof(mx[0] == '[' ? mx + 1 : mx);                     // i valori giornalieri sono array: [14.1]
+  w.tmin = atof(mn[0] == '[' ? mn + 1 : mn);
+  w.pop  = (pp && pp[0] == '[' && pp[1] != 'n') ? atoi(pp + 1) : 0;   // "null" se non disponibile
+  w.valid = true;
+  return true;
+}
+
+const char *weatherDesc(int c) {
+  if (c == 0) return "SERENO";
+  if (c == 1) return "QUASI SERENO";
+  if (c == 2) return "POCO NUVOLOSO";
+  if (c == 3) return "COPERTO";
+  if (c == 45 || c == 48) return "NEBBIA";
+  if (c >= 51 && c <= 55) return "PIOGGERELLA";
+  if (c == 56 || c == 57 || c == 66 || c == 67) return "PIOGGIA GELATA";
+  if (c >= 61 && c <= 65) return "PIOGGIA";
+  if ((c >= 71 && c <= 77)) return "NEVE";
+  if (c >= 80 && c <= 82) return "ROVESCI";
+  if (c == 85 || c == 86) return "ROVESCI NEVE";
+  if (c >= 95 && c <= 99) return "TEMPORALE";
+  return "--";
+}
+
+void drawSun(int cx, int cy, int r) {
+  gfx->fillCircle(cx, cy, r, C_YELLOW);
+  for (int i = 0; i < 8; i++) {
+    float a = i * 3.14159265f / 4;
+    gfx->drawLine(cx + cosf(a) * (r + 4), cy + sinf(a) * (r + 4), cx + cosf(a) * (r + 10), cy + sinf(a) * (r + 10), C_YELLOW);
+  }
+}
+
+void drawCloud(int cx, int cy, uint16_t col) {
+  gfx->fillCircle(cx - 13, cy + 3, 10, col);
+  gfx->fillCircle(cx + 1,  cy - 5, 14, col);
+  gfx->fillCircle(cx + 15, cy + 3, 9, col);
+  gfx->fillRoundRect(cx - 23, cy + 3, 47, 11, 5, col);
+}
+
+void drawWeatherIcon(int cx, int cy, int code) {
+  gfx->fillRect(cx - 38, cy - 32, 76, 64, C_BG);
+  const uint16_t CLOUD = 0xC618, DARK = 0x7BEF;
+  if (code == 0) { drawSun(cx, cy, 14); return; }
+  if (code == 1 || code == 2) { drawSun(cx - 10, cy - 8, 10); drawCloud(cx + 4, cy + 6, CLOUD); return; }
+  if (code == 3) { drawCloud(cx, cy, CLOUD); return; }
+  if (code == 45 || code == 48) {
+    drawCloud(cx, cy - 8, CLOUD);
+    for (int i = 0; i < 3; i++) gfx->drawFastHLine(cx - 22 + i * 4, cy + 12 + i * 6, 44 - i * 8, CLOUD);
+    return;
+  }
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {          // pioggia
+    drawCloud(cx, cy - 8, CLOUD);
+    for (int i = 0; i < 4; i++) {
+      int x = cx - 18 + i * 12;
+      gfx->drawLine(x, cy + 10, x - 4, cy + 22, C_BLUE);
+      gfx->drawLine(x + 1, cy + 10, x - 3, cy + 22, C_BLUE);
+    }
+    return;
+  }
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) {            // neve
+    drawCloud(cx, cy - 8, CLOUD);
+    for (int i = 0; i < 4; i++) gfx->fillCircle(cx - 18 + i * 12, cy + 16 + (i % 2) * 5, 3, C_TEXT);
+    return;
+  }
+  if (code >= 95) {                                                        // temporale
+    drawCloud(cx, cy - 8, DARK);
+    gfx->fillTriangle(cx + 2, cy + 6, cx - 8, cy + 20, cx + 1, cy + 20, C_YELLOW);
+    gfx->fillTriangle(cx + 1, cy + 20, cx + 9, cy + 6, cx - 4, cy + 30, C_YELLOW);
+    return;
+  }
+  drawCloud(cx, cy, CLOUD);
+}
+
+int gWeatherIconCode = -99;
+
+void renderWeather() {
+  char buf[24];
+  if (gW.valid) {
+    if (gWeatherIconCode != gW.code) { gWeatherIconCode = gW.code; drawWeatherIcon(120, 72, gW.code); }
+    snprintf(buf, sizeof(buf), "%d", (int)lroundf(gW.temp));
+    uint16_t c = gW.temp <= 3 ? 0x5DFF : (gW.temp >= 30 ? C_ORANGE : C_TEXT);
+    setField(fWTemp, buf, c);
+    setField(fWDesc, weatherDesc(gW.code), C_TEXT);
+    snprintf(buf, sizeof(buf), "MIN %d  MAX %d", (int)lroundf(gW.tmin), (int)lroundf(gW.tmax));
+    setField(fWMinMax, buf, C_GREY);
+    snprintf(buf, sizeof(buf), "PIOGGIA %d%%", gW.pop);
+    setField(fWMsg, wMsg[0] ? wMsg : buf, wMsg[0] ? C_RED : C_GREY);
+  } else {
+    setField(fWTemp, "--", C_GREY);
+    setField(fWDesc, "", C_GREY);
+    setField(fWMinMax, "", C_GREY);
+    bool offline = WiFi.status() != WL_CONNECTED;
+    setField(fWMsg, offline ? "NO WIFI" : (wMsg[0] ? wMsg : "AGGIORNO..."), offline ? C_YELLOW : (wMsg[0] ? C_RED : C_GREY));
+  }
+}
+
+void drawWeatherPage() {
+  invalidateFields();
+  gWeatherIconCode = -99;
+  gfx->fillScreen(C_BG);
+  char city[16];
+  snprintf(city, sizeof(city), "%.15s", WEATHER_CITY);
+  for (char *p = city; *p; p++) *p = toupper((unsigned char)*p);
+  setField(fWCity, city, C_GREY);
+  gfx->drawCircle(168, 112, 4, C_TEXT);                   // simbolo di grado (il font integrato non lo ha)
+  gfx->drawCircle(168, 112, 3, C_TEXT);
+  drawCentered("C", 190, 128, 3, C_TEXT);
+  renderWeather();
+  drawDots();
+}
+
+void pollWeather() {
+  if (WiFi.status() != WL_CONNECTED) { renderWeather(); return; }
+  if ((int32_t)(millis() - wNextPoll) < 0) return;
+  if (!nowEpoch()) return;                                // l'ora NTP serve per validare il certificato HTTPS
+  wMsg = "";
+  setField(fWMsg, "AGGIORNO...", C_GREY);                 // la richiesta HTTPS puo' durare qualche secondo
+  Weather w = gW;
+  bool ok = fetchWeather(w);
+  if (ok) { gW = w; wMsg = ""; wNextPoll = millis() + WEATHER_REFRESH_MIN * 60000UL; }
+  else    { wNextPoll = millis() + 60000UL; }             // errore: riprova fra un minuto
+  Serial.printf("weather: %s temp %.1f code %d\n", ok ? "ok" : wMsg, gW.temp, gW.code);
+  renderWeather();
+}
+
 void showPage() {
   if (page == 0) {
     invalidateFields();
@@ -796,8 +1190,14 @@ void showPage() {
     drawDots();
   } else if (page == 1) {
     drawIrrigationPage();
-  } else {
+  } else if (page == 2) {
     drawGlucosePage();
+  } else if (page == 3) {
+    drawClockPage();
+  } else if (page == 4) {
+    drawMoonPage();
+  } else {
+    drawWeatherPage();
   }
 }
 
@@ -892,13 +1292,18 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov");   // ora UTC per calcolare l'eta' della lettura
+  configTzTime(tzPosix(), "pool.ntp.org", "time.nist.gov");   // NTP + fuso orario locale (l'epoch resta UTC)
 }
 
 void loop() {
   handleTouch();
-  if (page == 0) pollSolar();      // il fotovoltaico si aggiorna solo quando e' visibile
-  else if (page == 1) irrigationTick();
-  else           pollGlucose();
+  switch (page) {                  // ogni schermata si aggiorna solo quando e' visibile
+    case 0: pollSolar();      break;
+    case 1: irrigationTick(); break;
+    case 2: pollGlucose();    break;
+    case 3: tickClock();      break;
+    case 4: tickMoon();       break;
+    default: pollWeather();   break;
+  }
   delay(10);
 }
