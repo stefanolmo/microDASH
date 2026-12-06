@@ -557,7 +557,7 @@ void renderSolar() {
 void drawDots() {
   for (int i = 0; i < NUM_PAGES; i++) {
     int x = 120 + (int)((i - (NUM_PAGES - 1) / 2.0f) * 16);
-    gfx->fillCircle(x, 232, 3, i == page ? C_TEXT : C_DIM);
+    gfx->fillCircle(x, 227, 3, i == page ? C_TEXT : C_DIM);
   }
 }
 
